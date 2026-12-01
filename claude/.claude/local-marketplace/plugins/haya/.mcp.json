@@ -1,5 +1,6 @@
 {
   "mcpServers": {
-    "haya": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server/haya.mjs"] }
+    "haya": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server/haya.mjs"] },
+    "haysto-v2": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server/haysto-v2.mjs"] }
   }
 }

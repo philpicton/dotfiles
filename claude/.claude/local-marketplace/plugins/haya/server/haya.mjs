@@ -1,33 +1,109 @@
 #!/usr/bin/env node
-// Haya MCP server: a dependency-free port of ~/.config/opencode/tools/haya.ts.
-// Speaks MCP (JSON-RPC 2.0, newline-delimited) over stdio.
+// haya MCP server: drives a Haya monorepo checkout (such as ~/code/haya-poc).
+// The checkout is found from the session's working directory on every call,
+// so the same server works for any clone or worktree. Dependency-free; speaks
+// MCP (JSON-RPC 2.0, newline-delimited) over stdio. For the old stack in
+// ~/code/haysto-v2, see haysto-v2.mjs.
 
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-const HAYA_DIR = "/Users/phil/code/haysto-v2";
 const MAX_OUTPUT = 8000;
 const CHECK_TIMEOUT = 300_000;
 const LONG_TIMEOUT = 900_000;
+const APP_DOMAIN = "haya-local.dev";
 
 const SCOPE_NOTE =
-  " Only for work in the Haysto Haya monorepo (~/code/haysto-v2 and its haysto-v2-create/collect/collaborate sub-repos); do not use in other projects.";
+  " Acts on the Haya monorepo checkout that contains the session's working directory (found by infra/compose.yml, .moon/workspace.yml and Makefile); for the old ~/code/haysto-v2 stack use the haysto-v2 server's tools instead.";
 
-function tail(text) {
-  if (text.length <= MAX_OUTPUT) return text;
-  return (
-    `... (truncated, showing last ${MAX_OUTPUT} chars)\n` +
-    text.slice(-MAX_OUTPUT)
+// The files that mark the root of a Haya monorepo checkout.
+const ROOT_MARKERS = ["infra/compose.yml", ".moon/workspace.yml", "Makefile"];
+
+const SERVICES = [
+  "api",
+  "create",
+  "collect",
+  "collaborate",
+  "supervisor",
+  "nginx",
+  "mysql",
+  "redis",
+  "mail",
+  "seaweedfs",
+];
+
+const WAIT_DEFAULT = ["api", "create", "collect", "collaborate", "nginx"];
+
+// What each app should answer once it's ready, through nginx.
+const HTTP_PROBES = {
+  api: { url: `https://api.${APP_DOMAIN}/sanctum/csrf-cookie`, ok: ["204"] },
+  create: { url: `https://admin.${APP_DOMAIN}/auth/login`, ok: ["200"] },
+  collect: { url: `https://dashboard.${APP_DOMAIN}/auth/login`, ok: ["200"] },
+  collaborate: { url: `https://partner.${APP_DOMAIN}/auth/login`, ok: ["200"] },
+};
+
+// ---------------------------------------------------------------------------
+// Finding the checkout
+// ---------------------------------------------------------------------------
+
+class NotInRepoError extends Error {}
+
+function isRoot(dir) {
+  return ROOT_MARKERS.every((marker) => existsSync(join(dir, marker)));
+}
+
+function findRoot() {
+  const starts = [process.env.CLAUDE_PROJECT_DIR, process.env.PWD, process.cwd()].filter(Boolean);
+
+  for (const start of starts) {
+    let dir = resolve(start);
+
+    for (;;) {
+      if (isRoot(dir)) return dir;
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+
+  throw new NotInRepoError(
+    `Not inside a Haya monorepo checkout (looked up from: ${[...new Set(starts)].join(", ")}). ` +
+      "Start Claude Code in the monorepo, or use the haysto-v2 server for the old stack.",
   );
 }
 
-async function run(cmd, args, opts) {
+// The compose project name, from the top-level `name:` in infra/compose.yml.
+function projectName(root) {
+  const match = readFileSync(join(root, "infra/compose.yml"), "utf8").match(/^name:\s*(\S+)/m);
+  return match ? match[1] : "haya";
+}
+
+// ---------------------------------------------------------------------------
+// Running commands
+// ---------------------------------------------------------------------------
+
+// The workspace image's user matches the host user (see infra/compose.yml).
+const commandEnv = {
+  ...process.env,
+  HOST_UID: process.env.HOST_UID ?? String(process.getuid()),
+  HOST_GID: process.env.HOST_GID ?? String(process.getgid()),
+};
+
+function tail(text) {
+  if (text.length <= MAX_OUTPUT) return text;
+  return `... (truncated, showing last ${MAX_OUTPUT} chars)\n` + text.slice(-MAX_OUTPUT);
+}
+
+async function run(root, cmd, args, opts) {
   try {
     const { stdout, stderr } = await execFileAsync(cmd, args, {
-      cwd: opts?.cwd ?? HAYA_DIR,
+      cwd: root,
+      env: commandEnv,
       timeout: opts?.timeout ?? CHECK_TIMEOUT,
       maxBuffer: 32 * 1024 * 1024,
       signal: opts?.signal,
@@ -40,243 +116,171 @@ async function run(cmd, args, opts) {
   }
 }
 
-let composeArgsCache = null;
+const composeArgsCache = new Map();
 
-async function composeArgs() {
-  if (!composeArgsCache) {
-    const { stdout } = await execFileAsync("make", ["dc"], {
-      cwd: HAYA_DIR,
-      timeout: 30_000,
-    });
-    const parts = stdout.trim().split(/\s+/).filter(Boolean);
-    if (parts[0] === "docker") parts.shift();
-    composeArgsCache = parts;
+// The compose arguments the Makefile uses (`make dc`), which include any
+// profiles enabled in .env. Falls back to the plain command if make fails,
+// for example when .env is missing.
+async function composeArgs(root) {
+  if (!composeArgsCache.has(root)) {
+    let parts;
+
+    try {
+      const { stdout } = await execFileAsync("make", ["-s", "dc"], {
+        cwd: root,
+        env: commandEnv,
+        timeout: 30_000,
+      });
+      parts = stdout.trim().split(/\s+/).filter(Boolean);
+      if (parts[0] === "docker") parts.shift();
+    } catch {
+      parts = [];
+    }
+
+    if (parts[0] !== "compose") {
+      parts = ["compose", "--project-directory", ".", "-f", "infra/compose.yml"];
+    }
+
+    composeArgsCache.set(root, parts);
   }
-  return composeArgsCache;
+
+  return composeArgsCache.get(root);
 }
 
-async function composeRun(service, inner, opts) {
-  const base = await composeArgs();
-  const envArgs = (opts?.env ?? []).flatMap((e) => ["-e", e]);
-  return run(
-    "docker",
-    [
-      ...base,
-      "run",
-      "--rm",
-      "-T",
-      "-q",
-      "-e",
-      "NPM_CONFIG_UPDATE_NOTIFIER=false",
-      ...envArgs,
-      service,
-      ...inner,
-    ],
-    { timeout: opts?.timeout ?? CHECK_TIMEOUT },
+async function compose(root, args, opts) {
+  return run(root, "docker", [...(await composeArgs(root)), ...args], opts);
+}
+
+async function composeJson(root, args) {
+  try {
+    const { stdout } = await execFileAsync("docker", [...(await composeArgs(root)), ...args], {
+      cwd: root,
+      env: commandEnv,
+      timeout: 30_000,
+    });
+    return parseJsonLines(stdout);
+  } catch {
+    return [];
+  }
+}
+
+function parseJsonLines(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return trimmed
+      .split("\n")
+      .filter(Boolean)
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line)];
+        } catch {
+          return [];
+        }
+      });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Other stacks
+// ---------------------------------------------------------------------------
+
+async function runningProjects() {
+  try {
+    const { stdout } = await execFileAsync("docker", ["compose", "ls", "--format", "json"], {
+      timeout: 30_000,
+    });
+    return parseJsonLines(stdout).filter((project) => /running/i.test(project.Status ?? ""));
+  } catch {
+    return [];
+  }
+}
+
+// Running stacks that would clash with this checkout's: the old haysto-v2
+// stack (same hostnames and ports), or another checkout using the same
+// compose project name (it would take over that checkout's containers).
+async function conflicts(root) {
+  const ownName = projectName(root);
+  const ownFile = join(root, "infra/compose.yml");
+
+  return (await runningProjects())
+    .filter((project) => {
+      const files = String(project.ConfigFiles ?? "");
+      if (project.Name === ownName) return !files.split(",").includes(ownFile);
+      return project.Name === "haysto-v2" || /haysto-v2/.test(files);
+    })
+    .map((project) => `${project.Name} (${project.Status}, ${project.ConfigFiles})`);
+}
+
+async function refuseIfConflicting(root) {
+  const found = await conflicts(root);
+  if (!found.length) return null;
+
+  return (
+    `Not started: another stack is using the same hostnames, ports or project name:\n${found.join("\n")}\n` +
+    "Stop it first (old stack: the haysto-v2 server's haysto_down; another checkout: `make down` there), then retry."
   );
 }
 
-async function composeExec(service, inner, opts) {
-  const base = await composeArgs();
-  return run("docker", [...base, "exec", "-T", service, ...inner], {
-    timeout: opts?.timeout ?? CHECK_TIMEOUT,
-  });
-}
-
-async function gitFiles(appDir) {
-  try {
-    const { stdout } = await execFileAsync("git", ["ls-files"], {
-      cwd: appDir,
-      timeout: 30_000,
-    });
-    return stdout
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
 // ---------------------------------------------------------------------------
-// Observability + readiness waiting
+// Readiness
 // ---------------------------------------------------------------------------
 
-const HAYA_SERVICES = {
-  api: "haysto-api",
-  create: "haysto-create",
-  collect: "haysto-collect",
-  collaborate: "haysto-collaborate",
-  nginx: "nginx",
-  mysql: "haysto-api_mysql-84",
-  supervisor: "haysto-api_supervisor",
-};
-
-const WAIT_DEFAULT = ["api", "create", "collect", "collaborate", "nginx"];
-
-async function composePs() {
+async function httpStatus(url) {
   try {
-    const base = await composeArgs();
     const { stdout } = await execFileAsync(
-      "docker",
-      [...base, "ps", "--format", "json"],
-      { cwd: HAYA_DIR, timeout: 30_000 },
+      "curl",
+      ["-sk", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10", url],
+      { timeout: 15_000 },
     );
-    const text = stdout.trim();
-    if (!text) return [];
-    try {
-      const parsed = JSON.parse(text);
-      return Array.isArray(parsed) ? parsed : [parsed];
-    } catch {
-      return text
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => {
-          try {
-            return JSON.parse(line);
-          } catch {
-            return { Service: line };
-          }
-        });
-    }
+    return stdout.trim();
   } catch {
-    return [];
+    return "000";
   }
 }
 
-async function probeService(svc) {
-  const containers = await composePs();
-  const match = containers.find((c) => c.Service === svc);
-  const state = match?.State ?? "missing";
-  if (!/^running$/i.test(state.trim()))
-    return { svc, ready: false, detail: state };
-  if (
-    svc === "haysto-create" ||
-    svc === "haysto-collect" ||
-    svc === "haysto-collaborate"
-  ) {
-    const out = await composeExec(
-      svc,
-      [
-        "node",
-        "-e",
-        "fetch('http://localhost:3000/').then(r=>console.log('READY '+r.status)).catch(e=>{console.log('NOTREADY '+(e.cause&&e.cause.code||e.message));process.exit(1)})",
-      ],
-      { timeout: 30_000 },
-    );
-    const m = out.match(/READY (\d+)/);
-    if (m) return { svc, ready: true, detail: `serving HTTP ${m[1]}` };
-    return { svc, ready: false, detail: "running, dev server not serving yet" };
-  }
-  return { svc, ready: true, detail: state };
+async function probe(root, service) {
+  const containers = await composeJson(root, ["ps", "--format", "json"]);
+  const state = containers.find((c) => c.Service === service)?.State ?? "missing";
+
+  if (!/^running$/i.test(state.trim())) return { service, ready: false, detail: state };
+
+  const check = HTTP_PROBES[service];
+  if (!check) return { service, ready: true, detail: state };
+
+  const status = await httpStatus(check.url);
+  return check.ok.includes(status)
+    ? { service, ready: true, detail: `serving (${check.url} → ${status})` }
+    : { service, ready: false, detail: `running, ${check.url} → ${status}` };
 }
 
-async function waitHealthy(keys, timeoutMs, signal) {
-  const svcs = keys.map((k) => HAYA_SERVICES[k] ?? k);
+async function waitHealthy(root, services, timeoutMs, signal) {
   const deadline = Date.now() + timeoutMs;
-  const format = (rows) => rows.map((r) => `${r.svc}: ${r.detail}`).join("\n");
+  const format = (rows) => rows.map((r) => `${r.service}: ${r.detail}`).join("\n");
   let last = [];
+
   for (;;) {
-    if (signal?.aborted)
-      return `Wait aborted.\n${format(last.map((r) => ({ svc: r.svc, detail: r.ready ? r.detail : `${r.detail} (not ready)` })))}`;
+    if (signal?.aborted) return `Wait aborted.\n${format(last)}`;
+
     last = [];
-    for (const svc of svcs) last.push(await probeService(svc));
+    for (const service of services) last.push(await probe(root, service));
+
     if (last.every((r) => r.ready)) return `All services ready:\n${format(last)}`;
-    if (Date.now() >= deadline)
-      return `Timed out after ${timeoutMs}ms. Still not ready:\n${format(last.filter((r) => !r.ready))}\nReady:\n${format(last.filter((r) => r.ready)) || "(none)"}`;
+
+    if (Date.now() >= deadline) {
+      return (
+        `Timed out after ${timeoutMs}ms. Not ready:\n${format(last.filter((r) => !r.ready))}\n` +
+        `Ready:\n${format(last.filter((r) => r.ready)) || "(none)"}`
+      );
+    }
+
     await new Promise((r) => setTimeout(r, 5000));
   }
 }
-
-// ---------------------------------------------------------------------------
-// App helpers
-// ---------------------------------------------------------------------------
-
-const CREATE_DIR = `${HAYA_DIR}/haysto-v2-create`;
-const COLLECT_DIR = `${HAYA_DIR}/haysto-v2-collect`;
-
-const FILES_DESC =
-  "Optional app-relative file paths to check instead of the whole project (e.g. ['components/AppFoo.vue']). Omit to check everything.";
-
-function sanitizeFiles(files) {
-  if (!files || !files.length) return null;
-  return files
-    .map((f) => f.trim())
-    .filter((f) => f && !f.startsWith("/") && f !== ".." && !f.startsWith("../"));
-}
-
-async function targetFiles(appDir, files) {
-  if (files && files.length) return sanitizeFiles(files) ?? [];
-  return gitFiles(appDir);
-}
-
-async function viaWrapper(appDir, script, extraFlags, files) {
-  const targets = await targetFiles(appDir, files);
-  if (!targets.length) return "(no files to check)";
-  return run(
-    "sh",
-    ["./scripts/run-in-docker.sh", "node", script, ...extraFlags, ...targets],
-    { cwd: appDir, timeout: LONG_TIMEOUT },
-  );
-}
-
-async function nuxtLint(service, args) {
-  const targets = sanitizeFiles(args.files);
-  if (targets?.length) {
-    return composeRun(
-      service,
-      ["npx", "eslint", ...(args.mode === "fix" ? ["--fix"] : []), ...targets],
-      { timeout: LONG_TIMEOUT },
-    );
-  }
-  if (args.files?.length) return "(no valid files to check — use app-relative paths)";
-  return composeRun(
-    service,
-    ["npm", "run", args.mode === "fix" ? "lint:fix" : "lint", "--silent"],
-    { timeout: LONG_TIMEOUT },
-  );
-}
-
-async function nuxtFormat(service, args) {
-  const targets = sanitizeFiles(args.files);
-  if (targets?.length) {
-    return composeRun(
-      service,
-      [
-        "npx",
-        "prettier",
-        args.mode === "fix" ? "--write" : "--check",
-        "--log-level",
-        "warn",
-        ...targets,
-      ],
-      { timeout: LONG_TIMEOUT },
-    );
-  }
-  if (args.files?.length) return "(no valid files to check — use app-relative paths)";
-  return composeRun(
-    service,
-    ["npm", "run", args.mode === "fix" ? "format:fix" : "format", "--silent"],
-    { timeout: LONG_TIMEOUT },
-  );
-}
-
-async function nuxtTypecheck(service, args) {
-  const script = args.mode === "check" ? "typecheck" : "typecheck:baseline";
-  return composeRun(service, ["npm", "run", script, "--silent"], {
-    timeout: LONG_TIMEOUT,
-  });
-}
-
-const NPM_INSTALLS = {
-  create: { service: "haysto-create", cmd: ["npm", "install"] },
-  collect: { service: "haysto-collect", cmd: ["npm", "install"] },
-  collaborate: { service: "haysto-collaborate", cmd: ["npm", "install"] },
-  shared: {
-    service: "haysto-create",
-    cmd: ["sh", "-c", "cd lib/js/haysto-v2-lib_shared && npm install"],
-  },
-};
 
 // ---------------------------------------------------------------------------
 // Tool definitions
@@ -289,157 +293,123 @@ const enumProp = (values, description, def) => ({
   ...(def !== undefined ? { default: def } : {}),
 });
 const boolProp = (description, def) => ({ type: "boolean", description, default: def });
-const filesProp = { type: "array", items: { type: "string" }, description: FILES_DESC };
-const checkFix = (description) => enumProp(["check", "fix"], description, "check");
-const typecheckMode = enumProp(["check", "baseline"], "typecheck mode", "baseline");
+
+const MOON_TARGET = /^[A-Za-z0-9_-]*:[A-Za-z0-9_-]+$/;
 
 const tools = [
   {
+    name: "haya_status",
+    description:
+      "Show the checkout this server is using, its container status, and any other running stack that would clash (the old haysto-v2 stack, or another checkout with the same project name). Read-only. Call this first.",
+    properties: {},
+    async execute(root) {
+      const containers = await composeJson(root, ["ps", "--all", "--format", "json"]);
+      const lines = [`Checkout: ${root} (compose project ${projectName(root)})`];
+
+      if (containers.length) {
+        lines.push(
+          ...containers.map((c) => {
+            const ports = Array.isArray(c.Publishers)
+              ? [
+                  ...new Set(
+                    c.Publishers.filter((p) => p?.PublishedPort && String(p.PublishedPort) !== "0").map(
+                      (p) => `${p.PublishedPort}->${p.TargetPort}`,
+                    ),
+                  ),
+                ].join(", ")
+              : "";
+            return `${c.Service ?? c.Name}: ${c.State ?? c.Status}${ports ? ` (${ports})` : ""}`;
+          }),
+        );
+
+        const running = new Set(containers.filter((c) => c.State === "running").map((c) => c.Service));
+        const missing = SERVICES.filter((s) => !running.has(s));
+        if (missing.length) lines.push(`Not running: ${missing.join(", ")} (start with haya_up)`);
+      } else {
+        lines.push("No containers for this checkout (start with haya_up).");
+      }
+
+      const clashes = await conflicts(root);
+      if (clashes.length) lines.push(`Clashing stacks running:\n${clashes.join("\n")}`);
+
+      return lines.join("\n");
+    },
+  },
+  {
     name: "haya_up",
     description:
-      "Start the Haya stack (docker compose up -d). Set installModules=true to run the non-interactive npm install for all Nuxt apps + shared lib first. Waits for services to be ready unless wait=false. Never run bare `make up` (it prompts interactively).",
-    properties: {
-      installModules: boolProp("Run node-modules install for all apps before starting", false),
-      wait: boolProp("Wait until services are ready before returning", true),
-    },
-    async execute(args) {
-      const parts = [];
-      if (args.installModules) {
-        parts.push(await run("make", ["npm", "ARGS=--install-all"], { timeout: LONG_TIMEOUT }));
-      }
-      parts.push(await run("make", ["dcup"], { timeout: LONG_TIMEOUT }));
-      if (args.wait) parts.push(await waitHealthy(WAIT_DEFAULT, 300_000));
+      "Start the stack (`make up`, which runs pnpm install through the install service first). Refuses if the old haysto-v2 stack or another checkout's stack is running. Waits until the apps answer over HTTPS unless wait=false.",
+    properties: { wait: boolProp("Wait until the apps are ready before returning", true) },
+    async execute(root, args, signal) {
+      const refused = await refuseIfConflicting(root);
+      if (refused) return refused;
+
+      const parts = [await run(root, "make", ["up"], { timeout: LONG_TIMEOUT })];
+      if (args.wait) parts.push(await waitHealthy(root, WAIT_DEFAULT, 300_000, signal));
       return parts.join("\n---\n");
     },
   },
   {
     name: "haya_down",
-    description: "Stop the Haya stack (docker compose down --remove-orphans).",
+    description: "Stop the stack (`make down`).",
     properties: {},
-    execute: () => run("make", ["down"], { timeout: CHECK_TIMEOUT }),
+    execute: (root) => run(root, "make", ["down"], { timeout: CHECK_TIMEOUT }),
   },
   {
     name: "haya_restart",
     description:
-      "Restart the Haya stack (down, then up). Set installModules=true to also reinstall all node modules non-interactively first. Waits for services to be ready unless wait=false.",
-    properties: {
-      installModules: boolProp("Reinstall all node modules before starting", false),
-      wait: boolProp("Wait until services are ready before returning", true),
-    },
-    async execute(args) {
-      const down = await run("make", ["down"], { timeout: CHECK_TIMEOUT });
-      let installed = "";
-      if (args.installModules) {
-        installed = await run("make", ["npm", "ARGS=--install-all"], { timeout: LONG_TIMEOUT });
-      }
-      const up = await run("make", ["dcup"], { timeout: LONG_TIMEOUT });
-      const parts = [down, installed, up].filter(Boolean);
-      if (args.wait) parts.push(await waitHealthy(WAIT_DEFAULT, 300_000));
+      "Restart the stack (`make restart`: down, then up). Waits until the apps answer over HTTPS unless wait=false.",
+    properties: { wait: boolProp("Wait until the apps are ready before returning", true) },
+    async execute(root, args, signal) {
+      const refused = await refuseIfConflicting(root);
+      if (refused) return refused;
+
+      const parts = [await run(root, "make", ["restart"], { timeout: LONG_TIMEOUT })];
+      if (args.wait) parts.push(await waitHealthy(root, WAIT_DEFAULT, 300_000, signal));
       return parts.join("\n---\n");
     },
   },
   {
+    name: "haya_wait_healthy",
+    description:
+      "Wait until services are running and the apps answer through nginx (admin, dashboard and partner /auth/login return 200; the API's /sanctum/csrf-cookie returns 204). Polls every 5s until the timeout.",
+    properties: {
+      services: {
+        type: "array",
+        items: { type: "string", enum: SERVICES },
+        description: "Which services to wait for",
+        default: WAIT_DEFAULT,
+      },
+      timeoutMs: { type: "number", description: "Max wait in ms (default 300000)", default: 300_000 },
+    },
+    execute: (root, args, signal) =>
+      waitHealthy(root, args.services ?? WAIT_DEFAULT, args.timeoutMs ?? 300_000, signal),
+  },
+  {
     name: "haya_build",
-    description: "Build Haya docker images (all, or a single service).",
-    properties: {
-      service: enumProp(
-        ["all", "api", "create", "collect", "collaborate"],
-        "Which service image to build",
-        "all",
-      ),
-    },
-    async execute(args) {
-      if (args.service === "all") return run("make", ["build"], { timeout: LONG_TIMEOUT });
-      const svc = args.service === "api" ? "haysto-api" : `haysto-${args.service}`;
-      const base = await composeArgs();
-      return run("docker", [...base, "build", svc], { timeout: LONG_TIMEOUT });
-    },
-  },
-  {
-    name: "haya_npm",
     description:
-      "Install node modules for Nuxt apps (non-interactive, inside docker). Scope 'all' installs create, collect, collaborate, then shared lib last (order matters).",
-    properties: {
-      scope: enumProp(
-        ["all", "create", "collect", "collaborate", "shared"],
-        "Which project to install node modules for",
-        "all",
-      ),
-    },
-    async execute(args) {
-      const order =
-        args.scope === "all" ? ["create", "collect", "collaborate", "shared"] : [args.scope];
-      const outputs = [];
-      for (const key of order) {
-        const { service, cmd } = NPM_INSTALLS[key];
-        outputs.push(`## ${key}\n` + (await composeRun(service, cmd, { timeout: LONG_TIMEOUT })));
-      }
-      return outputs.join("\n---\n");
-    },
-  },
-  {
-    name: "haya_exec_api",
-    description:
-      "Run a non-interactive shell command inside the haysto-api container (e.g. 'php artisan about', 'php -v', 'ls storage/logs'). Requires the stack to be up (haya_up). Local env only. Never use for interactive shells.",
-    properties: {
-      command: { type: "string", description: "Shell command to run inside haysto-api" },
-      timeoutMs: { type: "number", description: "Timeout in ms (default 120000)" },
-    },
-    required: ["command"],
-    execute: (args) =>
-      composeExec("haysto-api", ["sh", "-c", args.command], {
-        timeout: args.timeoutMs ?? 120_000,
-      }),
-  },
-  {
-    name: "haya_status",
-    description:
-      "Show Haya container status (service, state, published ports). Read-only. Call this before exec-based tools to check the stack is up.",
-    properties: {},
-    async execute() {
-      const containers = await composePs();
-      if (!containers.length) return "No containers found (stack may be down — see haya_up).";
-      return containers
-        .map((c) => {
-          const svc = c.Service ?? c.Name ?? "?";
-          const state = c.State ?? c.Status ?? "?";
-          const pubs = Array.isArray(c.Publishers)
-            ? [
-                ...new Set(
-                  c.Publishers.map((p) =>
-                    p?.PublishedPort && String(p.PublishedPort) !== "0"
-                      ? `${p.PublishedPort}->${p.TargetPort}`
-                      : `${p?.TargetPort} (internal)`,
-                  ).filter((s) => s && s !== "undefined (internal)"),
-                ),
-              ].join(", ")
-            : "";
-          return `${svc}: ${state}${pubs ? ` (${pubs})` : ""}`;
-        })
-        .join("\n");
+      "Build Docker images: all (`make build`), workspace (the Nuxt apps, install and Moon) or api (the API and supervisor).",
+    properties: { image: enumProp(["all", "workspace", "api"], "Which image to build", "all") },
+    execute(root, args) {
+      if (args.image === "all") return run(root, "make", ["build"], { timeout: LONG_TIMEOUT });
+      return compose(root, ["build", args.image], { timeout: LONG_TIMEOUT });
     },
   },
   {
     name: "haya_logs",
     description:
-      "Read recent logs for a Haya service. Read-only. Use tail to limit lines and contains to filter (e.g. 'ERROR').",
+      "Read recent logs for a service. Read-only. Use tail to limit lines and contains to filter (e.g. 'ERROR'). The Nuxt apps are SPAs, so runtime errors are in the browser console, not these logs.",
     properties: {
-      service: enumProp(
-        ["api", "create", "collect", "collaborate", "nginx", "mysql", "supervisor"],
-        "Which service's logs to read",
-      ),
+      service: enumProp(SERVICES, "Which service's logs to read"),
       tail: { type: "number", description: "Number of recent lines (default 100, max 2000)", default: 100 },
       contains: { type: "string", description: "Only show lines containing this substring" },
     },
     required: ["service"],
-    async execute(args) {
-      const base = await composeArgs();
+    async execute(root, args) {
       const lines = Math.max(1, Math.min(args.tail ?? 100, 2000));
-      const out = await run(
-        "docker",
-        [...base, "logs", "--no-color", "--tail", String(lines), HAYA_SERVICES[args.service]],
-        { timeout: 60_000 },
-      );
+      const out = await compose(root, ["logs", "--no-color", "--tail", String(lines), args.service], {
+        timeout: 60_000,
+      });
       const clean = out.replace(/\u001b\[[0-9;]*m/g, "");
       if (!args.contains) return clean;
       const needle = args.contains.toLowerCase();
@@ -448,125 +418,34 @@ const tools = [
     },
   },
   {
-    name: "haya_wait_healthy",
+    name: "haya_exec_api",
     description:
-      "Wait until Haya services are running and Nuxt dev servers answer HTTP. Polls every 5s until timeout. Use after haya_up/haya_restart before API-dependent work.",
+      "Run a non-interactive shell command in the api container (e.g. 'php artisan about', or tinker with --execute). Requires the stack to be up. Local only; never for interactive shells.",
     properties: {
-      services: {
-        type: "array",
-        items: { type: "string", enum: ["api", "create", "collect", "collaborate", "nginx"] },
-        description: "Which services to wait for",
-        default: WAIT_DEFAULT,
-      },
-      timeoutMs: { type: "number", description: "Max wait in ms (default 300000)", default: 300_000 },
+      command: { type: "string", description: "Shell command to run in the api container" },
+      timeoutMs: { type: "number", description: "Timeout in ms (default 120000)" },
     },
-    execute: (args, signal) =>
-      waitHealthy(args.services ?? WAIT_DEFAULT, args.timeoutMs ?? 300_000, signal),
-  },
-  {
-    name: "haya_create_lint",
-    description:
-      "Run eslint on haysto-v2-create inside docker. Mode check reports errors, fix auto-fixes them. Pass files to check only those paths.",
-    properties: { mode: checkFix("check or auto-fix"), files: filesProp },
-    execute: (args) =>
-      viaWrapper(CREATE_DIR, "scripts/eslint.mjs", args.mode === "fix" ? ["--fix"] : [], args.files),
-  },
-  {
-    name: "haya_create_format",
-    description:
-      "Run prettier on haysto-v2-create inside docker. Mode check reports diffs, fix rewrites files. Pass files to check only those paths.",
-    properties: { mode: checkFix("check or write fixes"), files: filesProp },
-    execute: (args) =>
-      viaWrapper(CREATE_DIR, "scripts/prettier.mjs", args.mode === "fix" ? ["--write"] : [], args.files),
-  },
-  {
-    name: "haya_create_baseline",
-    description:
-      "TypeScript baseline check for haysto-v2-create inside docker: fails only on new errors vs the baseline. The baseline file is maintainer-managed — fix the code, never rewrite the baseline.",
-    properties: { files: filesProp },
-    execute: (args) => viaWrapper(CREATE_DIR, "scripts/typescript-baseline-check.mjs", [], args.files),
-  },
-  {
-    name: "haya_collect_lint",
-    description:
-      "Run eslint on haysto-v2-collect inside docker. Mode check reports errors, fix auto-fixes them. Pass files to check only those paths.",
-    properties: { mode: checkFix("check or auto-fix"), files: filesProp },
-    execute: (args) =>
-      viaWrapper(COLLECT_DIR, "scripts/eslint.mjs", args.mode === "fix" ? ["--fix"] : [], args.files),
-  },
-  {
-    name: "haya_collect_format",
-    description:
-      "Run prettier on haysto-v2-collect inside docker. Mode check reports diffs, fix rewrites files. Pass files to check only those paths.",
-    properties: { mode: checkFix("check or write fixes"), files: filesProp },
-    execute: (args) =>
-      viaWrapper(COLLECT_DIR, "scripts/prettier.mjs", args.mode === "fix" ? ["--write"] : [], args.files),
-  },
-  {
-    name: "haya_collect_baseline",
-    description:
-      "TypeScript baseline check for haysto-v2-collect inside docker: fails only on new errors vs the baseline. The baseline file is maintainer-managed — fix the code, never rewrite the baseline.",
-    properties: { files: filesProp },
-    execute: (args) => viaWrapper(COLLECT_DIR, "scripts/typescript-baseline-check.mjs", [], args.files),
-  },
-  {
-    name: "haya_collaborate_lint",
-    description:
-      "Run eslint on haysto-v2-collaborate inside docker. Mode check reports, fix auto-fixes. Pass files to lint only those paths.",
-    properties: { mode: checkFix("check or auto-fix"), files: filesProp },
-    execute: (args) => nuxtLint("haysto-collaborate", args),
-  },
-  {
-    name: "haya_collaborate_format",
-    description:
-      "Run prettier on haysto-v2-collaborate inside docker. Mode check reports, fix rewrites. Pass files to check only those paths.",
-    properties: { mode: checkFix("check or write fixes"), files: filesProp },
-    execute: (args) => nuxtFormat("haysto-collaborate", args),
-  },
-  {
-    name: "haya_collaborate_typecheck",
-    description:
-      "Typecheck haysto-v2-collaborate inside docker. check = full vue-tsc, baseline = fail only on new errors vs baseline. The baseline file is maintainer-managed — fix the code, never rewrite the baseline.",
-    properties: { mode: typecheckMode },
-    execute: (args) => nuxtTypecheck("haysto-collaborate", args),
-  },
-  {
-    name: "haya_phpstan",
-    description:
-      "Run PHPStan analysis inside haysto-api. Requires the stack to be up. Optional path limits analysis (e.g. 'app/Services').",
-    properties: {
-      path: { type: "string", description: "Sub-path to analyse, relative to haysto-v2-api" },
-    },
-    execute: (args) =>
-      run("make", ["phpstan", ...(args.path ? ["dir=" + args.path] : [])], {
-        timeout: LONG_TIMEOUT,
+    required: ["command"],
+    execute: (root, args) =>
+      compose(root, ["exec", "-T", "api", "sh", "-c", args.command], {
+        timeout: args.timeoutMs ?? 120_000,
       }),
   },
   {
-    name: "haya_phpstan_baseline",
-    description:
-      "Regenerate the PHPStan baseline inside haysto-api (make baseline). Requires the stack to be up. Use sparingly — it rewrites baselines.",
-    properties: {},
-    execute: () => run("make", ["baseline"], { timeout: LONG_TIMEOUT }),
-  },
-  {
     name: "haya_migrate",
-    description: "Run database migrations inside haysto-api (make migrate). Requires the stack to be up.",
+    description: "Run database migrations (`make migrate`). Requires the stack to be up.",
     properties: {},
-    execute: () => run("make", ["migrate"], { timeout: CHECK_TIMEOUT }),
+    execute: (root) => run(root, "make", ["migrate"], { timeout: CHECK_TIMEOUT }),
   },
   {
-    name: "haya_api_seed",
+    name: "haya_seed",
     description:
-      "Run a non-destructive API seeder: cases (bulk dev cases), case (single dev case), deployment-safe, fact-find, or permissions reseed. Requires the stack to be up.",
+      "Run a non-destructive seeder: cases (bulk dev cases), case (one dev case), deployment-safe, fact-find, or permissions (reseed permissions). Requires the stack to be up. A full drop and re-seed (`make fresh`) isn't offered here; ask the user to run it.",
     properties: {
-      target: enumProp(
-        ["cases", "case", "deployment-safe", "fact-find", "permissions"],
-        "Which seeder to run",
-      ),
+      target: enumProp(["cases", "case", "deployment-safe", "fact-find", "permissions"], "Which seeder to run"),
     },
     required: ["target"],
-    execute(args) {
+    execute(root, args) {
       const targets = {
         cases: "cases",
         case: "case",
@@ -574,7 +453,54 @@ const tools = [
         "fact-find": "seed_fact_find",
         permissions: "update_permissions",
       };
-      return run("make", [targets[args.target]], { timeout: LONG_TIMEOUT });
+      return run(root, "make", [targets[args.target]], { timeout: LONG_TIMEOUT });
+    },
+  },
+  {
+    name: "haya_install",
+    description:
+      "Install JS dependencies (`make install`: pnpm install in the install container). Can update pnpm-lock.yaml; ask the user before running it for a dependency change.",
+    properties: {},
+    execute: (root) => run(root, "make", ["install"], { timeout: LONG_TIMEOUT }),
+  },
+  {
+    name: "haya_check",
+    description:
+      "Run lint, format and analyse on the projects affected by uncommitted changes (`make check`, i.e. `moon run :check --affected`). The usual check before handing work back.",
+    properties: {},
+    execute: (root) => run(root, "make", ["check"], { timeout: LONG_TIMEOUT }),
+  },
+  {
+    name: "haya_moon",
+    description:
+      "Run Moon tasks in the workspace container, e.g. targets ['create:lint'], [':check'] with affected=true, ['api:analyse'], ['create:analyse-baseline'], or ['inventory-check:inventory'] with args ['--complete']. Task names are in .moon/tasks/*.yml and each project's moon.yml.",
+    properties: {
+      targets: {
+        type: "array",
+        items: { type: "string" },
+        description: "Moon targets, as project:task or :task (all projects)",
+      },
+      affected: boolProp("Only run for projects affected by uncommitted changes (--affected)", false),
+      args: {
+        type: "array",
+        items: { type: "string" },
+        description: "Arguments passed to the task itself (after --)",
+      },
+    },
+    required: ["targets"],
+    execute(root, args) {
+      const targets = args.targets ?? [];
+      const invalid = targets.filter((t) => !MOON_TARGET.test(t));
+      if (!targets.length || invalid.length) {
+        return `Invalid targets: ${invalid.join(", ") || "(none given)"}. Use project:task or :task.`;
+      }
+
+      const moonArgs = ["run", ...targets, ...(args.affected ? ["--affected"] : [])];
+      if (args.args?.length) moonArgs.push("--", ...args.args);
+
+      return compose(root, ["run", "--rm", "-T", "workspace", "moon", ...moonArgs], {
+        timeout: LONG_TIMEOUT,
+      });
     },
   },
 ];
@@ -601,6 +527,7 @@ function send(msg) {
 
 async function handle(msg) {
   const { id, method, params } = msg;
+
   switch (method) {
     case "initialize":
       return send({
@@ -608,7 +535,7 @@ async function handle(msg) {
         result: {
           protocolVersion: params?.protocolVersion ?? "2025-06-18",
           capabilities: { tools: {} },
-          serverInfo: { name: "haya", version: "1.0.0" },
+          serverInfo: { name: "haya", version: "1.1.0" },
         },
       });
     case "ping":
@@ -633,10 +560,13 @@ async function handle(msg) {
       if (!tool) {
         return send({ id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } });
       }
+
       const controller = new AbortController();
       inflight.set(id, controller);
+
       try {
-        const text = await tool.execute(withDefaults(tool, params.arguments), controller.signal);
+        const root = findRoot();
+        const text = await tool.execute(root, withDefaults(tool, params.arguments), controller.signal);
         send({ id, result: { content: [{ type: "text", text }] } });
       } catch (err) {
         send({

@@ -6,7 +6,7 @@
     {
       "name": "haya",
       "source": "./plugins/haya",
-      "description": "Haya monorepo dev tools (stack lifecycle, logs, lint, format, typecheck, phpstan, seeders) and browser-testing skill"
+      "description": "Haya dev tools as two MCP servers you can toggle (haya: the monorepo checkout in the session's directory; haysto-v2: the old ~/code/haysto-v2 stack), plus the browser-testing skill"
     },
     {
       "name": "chrome-devtools",

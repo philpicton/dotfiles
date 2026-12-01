@@ -1,6 +1,6 @@
 {
   "name": "haya",
-  "description": "Haya monorepo dev tools as an MCP server, plus a local browser-testing skill (test logins, workflow)",
-  "version": "1.0.1",
+  "description": "Haya dev tools as two MCP servers (haya: the monorepo checkout in the session's directory; haysto-v2: the old ~/code/haysto-v2 stack), plus a local browser-testing skill (test logins, workflow)",
+  "version": "1.1.0",
   "author": { "name": "Phil Picton" }
 }
