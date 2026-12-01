@@ -68,6 +68,10 @@ fi
 
 alias tt="tmux attach -t haya"
 
+# only works in haya-poc for now
+alias moon="tools/moon"
+
+
 # Open the primary Haya repositories in separate Kitty tabs running Neovim.
 # function jj() {
 #     local repo
